@@ -1,0 +1,23 @@
+# Xcode build output
+build/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcworkspace/xcshareddata/
+*.xcuserstate
+
+# Swift Package Manager
+.build/
+.swiftpm/
+*.resolved
+
+# System
+.DS_Store
+*.swp
+*.swo
+
+# Credentials / secrets (never commit these)
+*.plist
+!Info.plist
+Secrets.swift
+Config.swift
