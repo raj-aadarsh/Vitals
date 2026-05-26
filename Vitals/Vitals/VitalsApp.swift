@@ -10,8 +10,9 @@ import SwiftUI
 @main
 struct VitalsApp: App {
     var body: some Scene {
-        WindowGroup {
+        MenuBarExtra("Vitals", systemImage: "cpu") {
             ContentView()
         }
+        .menuBarExtraStyle(.window)
     }
 }
