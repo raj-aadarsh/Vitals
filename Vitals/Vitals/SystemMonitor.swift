@@ -35,7 +35,7 @@ struct StorageVolume: Identifiable {
 
 // MARK: - SystemMonitor
 
-class SystemMonitor: ObservableObject {
+class SystemMonitor: ObservableObject, PanelVisibilityAware {
 
     // RAM
     @Published var ramUsedGB: Double = 0
@@ -99,8 +99,11 @@ class SystemMonitor: ObservableObject {
 
     // MARK: - Private state
 
-    private var timer: Timer?
+    private var timer: Timer?                    // only exists while the panel is open
     private let smc = SMCHelper()
+    private let queue = DispatchQueue(label: "Vitals.SystemMonitor", qos: .utility)   // one update at a time
+    private var isRefreshing = false
+    private var lastSampleTime: TimeInterval = 0 // when the last update ran (only touched on `queue`)
 
     private var prevNetworkBytes: [String: (up: UInt64, down: UInt64)] = [:]
     private var prevCoreInfo: processor_info_array_t?
@@ -117,8 +120,25 @@ class SystemMonitor: ObservableObject {
         fetchStaticInfo()
         refresh()
         scanStorageCategories()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.refresh()
+        // No timer here. It only runs while the panel is open: see panelVisibilityChanged(_:).
+    }
+
+    /// Called when the Vitals panel is shown or hidden (see PanelVisibility.swift).
+    /// While it's hidden there is no timer at all, so Vitals does no work in the background.
+    func panelVisibilityChanged(_ isVisible: Bool) {
+        if isVisible {
+            guard timer == nil else { return }
+            refresh()   // fresh numbers straight away
+            // Speeds need two readings, so the first timed update comes 1 s later, then every 2 s.
+            let newTimer = Timer(fire: Date().addingTimeInterval(1), interval: 2.0, repeats: true) { [weak self] _ in
+                self?.refresh()
+            }
+            newTimer.tolerance = 0.25
+            RunLoop.main.add(newTimer, forMode: .common)
+            timer = newTimer
+        } else {
+            timer?.invalidate()
+            timer = nil
         }
     }
 
@@ -153,6 +173,7 @@ class SystemMonitor: ObservableObject {
     }
 
     deinit {
+        timer?.invalidate()
         if let prev = prevCoreInfo {
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: prev),
                           vm_size_t(prevCoreCount) * vm_size_t(MemoryLayout<integer_t>.size) * vm_size_t(CPU_STATE_MAX))
@@ -160,21 +181,34 @@ class SystemMonitor: ObservableObject {
     }
 
     private func refresh() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        guard !isRefreshing else { return }   // the previous update is still running
+        isRefreshing = true
+
+        queue.async { [weak self] in
             guard let self else { return }
+
+            // Speeds (CPU %, network, disk) come from comparing with the previous
+            // update. If that one is too old (the panel was closed for a while) or
+            // too recent, this update only sets a fresh starting point for them.
+            let now = ProcessInfo.processInfo.systemUptime
+            let seconds = now - self.lastSampleTime
+            self.lastSampleTime = now
+            let speedsValid = seconds >= 0.5 && seconds <= 5
 
             let ram     = self.fetchRAM()
             let cpu     = self.fetchCPU()
             let battery = self.fetchBattery()
-            let network = self.fetchNetwork()
+            let network = self.fetchNetwork(seconds: seconds)
             let storage = self.fetchStorage()
             let fanData = self.fetchFan()
             let temps   = self.fetchTemperatures()
             let hz      = self.fetchDisplayHz()
             let gpu     = self.fetchGPU()
-            let disk    = self.fetchDiskIO()
+            let disk    = self.fetchDiskIO(seconds: seconds)
 
             DispatchQueue.main.async {
+                self.isRefreshing = false
+
                 self.ramUsedGB       = ram.used
                 self.ramTotalGB      = ram.total
                 self.ramAvailableGB  = ram.available
@@ -184,8 +218,11 @@ class SystemMonitor: ObservableObject {
                 self.ramCachedGB     = ram.cached
                 self.ramFreeGB       = ram.free
 
-                self.cpuUsagePercent = cpu.overall
-                self.perCoreUsage    = cpu.cores
+                // (The very first time, show the CPU figure anyway so the page isn't empty.)
+                if speedsValid || self.perCoreUsage.isEmpty {
+                    self.cpuUsagePercent = cpu.overall
+                    self.perCoreUsage    = cpu.cores
+                }
 
                 self.batteryPercent          = battery.percent
                 self.isCharging              = battery.charging
@@ -196,9 +233,11 @@ class SystemMonitor: ObservableObject {
                 self.batteryWatts            = battery.watts
                 self.timeRemainingMinutes    = battery.minutesRemaining
 
-                self.networkUpBytesPerSec   = network.totalUp
-                self.networkDownBytesPerSec = network.totalDown
-                self.networkInterfaces      = network.interfaces
+                if speedsValid {
+                    self.networkUpBytesPerSec   = network.totalUp
+                    self.networkDownBytesPerSec = network.totalDown
+                    self.networkInterfaces      = network.interfaces
+                }
 
                 self.volumes = storage
 
@@ -217,12 +256,14 @@ class SystemMonitor: ObservableObject {
                 } else if self.gpuCoreCount == 0 {
                     self.gpuCoreCount = Self.gpuCoresForChip(self.chipName)
                 }
-                self.diskReadBytesPerSec  = disk.read
-                self.diskWriteBytesPerSec = disk.write
-                self.diskInternalReadBytesPerSec  = disk.intRead
-                self.diskInternalWriteBytesPerSec = disk.intWrite
-                self.diskExternalReadBytesPerSec  = disk.extRead
-                self.diskExternalWriteBytesPerSec = disk.extWrite
+                if speedsValid {
+                    self.diskReadBytesPerSec  = disk.read
+                    self.diskWriteBytesPerSec = disk.write
+                    self.diskInternalReadBytesPerSec  = disk.intRead
+                    self.diskInternalWriteBytesPerSec = disk.intWrite
+                    self.diskExternalReadBytesPerSec  = disk.extRead
+                    self.diskExternalWriteBytesPerSec = disk.extWrite
+                }
             }
         }
     }
@@ -365,7 +406,7 @@ class SystemMonitor: ObservableObject {
 
     // MARK: - Network
 
-    private func fetchNetwork() -> (totalUp: UInt64, totalDown: UInt64, interfaces: [NetworkInterface]) {
+    private func fetchNetwork(seconds: Double) -> (totalUp: UInt64, totalDown: UInt64, interfaces: [NetworkInterface]) {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0 else { return (0, 0, []) }
         defer { freeifaddrs(ifaddr) }
@@ -390,8 +431,8 @@ class SystemMonitor: ObservableObject {
 
         for (name, curr) in snapshot {
             let prev   = prevNetworkBytes[name] ?? curr
-            let upPS   = curr.up   > prev.up   ? (curr.up   - prev.up)   / 2 : 0
-            let downPS = curr.down > prev.down ? (curr.down - prev.down) / 2 : 0
+            let upPS   = Self.perSecond(curr.up,   since: prev.up,   seconds: seconds)
+            let downPS = Self.perSecond(curr.down, since: prev.down, seconds: seconds)
             if upPS > 0 || downPS > 0 {
                 interfaces.append(NetworkInterface(id: name,
                                                     uploadBytesPerSec: upPS,
@@ -611,7 +652,7 @@ class SystemMonitor: ObservableObject {
         return result
     }
 
-    private func fetchDiskIO() -> (read: UInt64, write: UInt64,
+    private func fetchDiskIO(seconds: Double) -> (read: UInt64, write: UInt64,
                                     intRead: UInt64, intWrite: UInt64,
                                     extRead: UInt64, extWrite: UInt64) {
         var iterator: io_iterator_t = 0
@@ -641,18 +682,24 @@ class SystemMonitor: ObservableObject {
             entry = IOIteratorNext(iterator)
         }
 
-        let readPS     = totalRead  > prevDiskRead         ? (totalRead  - prevDiskRead)         / 2 : 0
-        let writePS    = totalWrite > prevDiskWrite        ? (totalWrite - prevDiskWrite)        / 2 : 0
-        let intReadPS  = intRead  > prevDiskInternalRead   ? (intRead  - prevDiskInternalRead)   / 2 : 0
-        let intWritePS = intWrite > prevDiskInternalWrite  ? (intWrite - prevDiskInternalWrite)  / 2 : 0
-        let extReadPS  = extRead  > prevDiskExternalRead   ? (extRead  - prevDiskExternalRead)   / 2 : 0
-        let extWritePS = extWrite > prevDiskExternalWrite  ? (extWrite - prevDiskExternalWrite)  / 2 : 0
+        let readPS     = Self.perSecond(totalRead,  since: prevDiskRead,          seconds: seconds)
+        let writePS    = Self.perSecond(totalWrite, since: prevDiskWrite,         seconds: seconds)
+        let intReadPS  = Self.perSecond(intRead,    since: prevDiskInternalRead,  seconds: seconds)
+        let intWritePS = Self.perSecond(intWrite,   since: prevDiskInternalWrite, seconds: seconds)
+        let extReadPS  = Self.perSecond(extRead,    since: prevDiskExternalRead,  seconds: seconds)
+        let extWritePS = Self.perSecond(extWrite,   since: prevDiskExternalWrite, seconds: seconds)
 
         prevDiskRead  = totalRead;  prevDiskWrite  = totalWrite
         prevDiskInternalRead  = intRead;  prevDiskInternalWrite  = intWrite
         prevDiskExternalRead  = extRead;  prevDiskExternalWrite  = extWrite
 
         return (readPS, writePS, intReadPS, intWritePS, extReadPS, extWritePS)
+    }
+
+    /// Bytes per second from two readings of an ever-growing byte counter.
+    private static func perSecond(_ now: UInt64, since before: UInt64, seconds: Double) -> UInt64 {
+        guard now > before, seconds > 0 else { return 0 }
+        return UInt64(min(Double(now - before) / seconds, 1e15))   // cap guards against odd inputs
     }
 }
 

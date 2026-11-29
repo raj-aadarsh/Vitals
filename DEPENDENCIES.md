@@ -10,8 +10,8 @@ Update this file whenever a new `import` is added to the code or a new system to
 
 | Tool | Version |
 |------|---------|
-| Swift | 6.3.2 |
-| Xcode | 26.5 |
+| Swift | 6.4.2 |
+| Xcode | 27.2 |
 | Swift language mode | 5.0 |
 | macOS deployment target | 26.5 |
 
@@ -30,10 +30,29 @@ Update this file whenever a new `import` is added to the code or a new system to
 | `Combine` | `@Published` / `ObservableObject` reactivity |
 | `CoreGraphics` | Display refresh rate (`CGDisplayCopyDisplayMode`) |
 | `Darwin` | Low-level POSIX calls: `statfs`, `sysctl`, `host_statistics`, `host_processor_info` (CPU/RAM stats) |
-| `IOKit` | Hardware access: SMC (fan + temperature), disk I/O, GPU info |
+| `IOKit` | Hardware access: SMC (fan + temperature), disk I/O, GPU info, lid open/closed |
 | `IOKit.ps` | Power source / battery info |
+| `IOKit.hid` | Lid angle (hinge sensor), read as a HID feature report |
+| `AppKit` | Knowing when the panel is shown/hidden, so all updates pause while it's closed; app names (`NSRunningApplication`) |
+| `CoreMediaIO` | Camera on/off (`kCMIODevicePropertyDeviceIsRunningSomewhere`) |
+| `CoreAudio` | Microphone / speaker on/off, which apps use them, output device, mute |
+| `AudioToolbox` | Speaker volume (`kAudioHardwareServiceDeviceProperty_VirtualMainVolume`) |
+| `CoreWLAN` | Wi-Fi on/off, signal strength, link speed |
+| `CoreLocation` | Location Services on/off (the system switch only; no location is ever read) |
+| `LocalAuthentication` | Touch ID ready/unavailable (`canEvaluatePolicy`, never shows a prompt) |
+| `SystemConfiguration` | Bluetooth on/off (`com.apple.MobileBluetooth` key in the dynamic store) |
 
 All of these ship with macOS — nothing to install.
+
+## Private (undocumented) APIs
+
+| What | Functions | Notes |
+|------|-----------|-------|
+| Ambient light sensor | `IOHIDEventSystemClientCreate`, `IOHIDEventSystemClientSetMatching`, `IOHIDEventSystemClientCopyServices`, `IOHIDServiceClientCopyEvent`, `IOHIDEventGetFloatValue` (IOKit) | Looked up at runtime with `dlsym`. If a future macOS removes them, the Light sensor row shows "Unavailable"; the app does not crash. |
+
+## Privacy permissions
+
+**None needed.** The Sensors page only reads on/off status. It never turns on the camera or mic, never reads your location, and skips the Wi-Fi network name (that would need Location permission). Bluetooth is read without `IOBluetooth`/`CoreBluetooth`, which would need a Bluetooth permission.
 
 ---
 
