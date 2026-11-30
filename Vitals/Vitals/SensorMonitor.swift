@@ -9,6 +9,7 @@ import CoreLocation
 import LocalAuthentication
 import IOKit
 import IOKit.hid
+import IOKit.ps
 import SystemConfiguration
 
 // MARK: - Data Models
@@ -26,6 +27,16 @@ struct WiFiStatus: Equatable {
     let isOn: Bool
     let rssi: Int           // signal strength in dBm (e.g. -52); 0 = not connected
     let speedMbps: Double   // current link speed; 0 = not connected
+}
+
+/// One sensor on the Mac's sensor chip (accelerometer, gyroscope and friends).
+struct ChipSensorStatus: Equatable {
+    let id: String                     // the chip's own name, e.g. "accel"
+    let isOn: Bool                     // switched on, or reported something in the last 10 s
+    let readingsPerSecond: Int         // counted between refreshes (0 = not streaming, or under 5 a second)
+    let readingsSinceWake: Int?        // the sensor's own counter
+    let lastActiveSecondsAgo: Double?  // nil = not used since the Mac last woke
+    let usedBy: [String]               // apps that have it open right now
 }
 
 /// One snapshot of every sensor. It's a plain value, so the background reader
@@ -55,9 +66,17 @@ struct SensorReadings: Equatable {
     var lidClosed: Bool? = nil        // nil = no lid (desktop Mac)
     var lidAngle: Int? = nil          // degrees
     var lightLux: Double? = nil
+    var lightKelvin: Double? = nil    // colour of the room light (what True Tone uses)
     var thermalState: ProcessInfo.ThermalState = .nominal
+    var ssdCelsius: Double? = nil
+    var powerChipCelsius: Double? = nil
+    var systemWatts: Double? = nil    // whole Mac, right now
+    var chargerConnected = false
+    var chargerWatts: Int? = nil
+    var chipSensors: [ChipSensorStatus] = []   // accelerometer, gyroscope and friends
 
     var cameraInUse: Bool { !camerasInUse.isEmpty }
+    func chipSensor(_ id: String) -> ChipSensorStatus? { chipSensors.first { $0.id == id } }
 }
 
 // MARK: - SensorMonitor
@@ -152,8 +171,10 @@ final class SensorReader {
 
     private let ownPID = ProcessInfo.processInfo.processIdentifier
     private let audioSystem = AudioObjectID(kAudioObjectSystemObject)
-    private lazy var lightSensor = AmbientLightSensor()
+    private lazy var hidSensors = HIDSensors()
     private lazy var lidSensor = LidAngleSensor()
+    private lazy var sensorChip = SensorChip()
+    private lazy var smc = SMCHelper()
     private lazy var dynamicStore = SCDynamicStoreCreate(nil, "Vitals" as CFString, nil, nil)
 
     // MARK: Quick check: runs every tick while the panel is open
@@ -196,13 +217,26 @@ final class SensorReader {
 
         r.lidClosed = lidIsClosed()
         r.lidAngle  = r.lidClosed == false ? lidSensor.angle() : nil
-        r.lightLux  = lightSensor.lux()
+        let light = hidSensors.light()
+        r.lightLux    = light?.lux
+        r.lightKelvin = light?.kelvin
         r.thermalState = ProcessInfo.processInfo.thermalState
+
+        r.systemWatts      = smc.floatValue("PSTR").flatMap { (0.01...500).contains($0) ? $0 : nil }  // "System Total" power
+        let charger = chargerStatus()
+        r.chargerConnected = charger.connected
+        r.chargerWatts     = charger.watts
+
+        r.chipSensors = sensorChip.statuses()
 
         // These rarely change, so SensorMonitor only asks for them every 10 s.
         if includeSlow {
             r.locationOn = CLLocationManager.locationServicesEnabled()
             r.touchID = touchIDStatus(lidClosed: r.lidClosed == true)
+            // Each named heat sensor takes ~1 ms to read (the chip measures fresh),
+            // and temperatures change slowly, so these ride along every 10 s too.
+            r.ssdCelsius       = hidSensors.ssdTemperature()
+            r.powerChipCelsius = hidSensors.powerChipTemperature()
         }
         r.detailsChecked = true
     }
@@ -381,6 +415,15 @@ final class SensorReader {
                                                kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool
     }
 
+    // MARK: Charger (public IOKit power-source API)
+
+    private func chargerStatus() -> (connected: Bool, watts: Int?) {
+        guard let details = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any] else {
+            return (false, nil)
+        }
+        return (true, details[kIOPSPowerAdapterWattsKey] as? Int)
+    }
+
     // MARK: Touch ID (only asks "could Touch ID be used?"; never shows a prompt)
 
     private func touchIDStatus(lidClosed: Bool) -> TouchIDStatus {
@@ -426,23 +469,28 @@ private final class LidAngleSensor {
     }
 }
 
-// MARK: - Ambient light sensor
+// MARK: - HID event-system sensors (light + named heat sensors)
 
-/// The light sensor next to the camera. macOS has no public API for it, so the
-/// IOKit functions are looked up at runtime. If a future macOS removes them,
-/// `lux()` just returns nil and the row says "Unavailable"; nothing crashes.
-private final class AmbientLightSensor {
+/// Sensors macOS only exposes through its HID "event system": the light sensor
+/// next to the camera (brightness + colour) and named heat sensors such as the
+/// SSD and the power-management chips. There's no public API for these, so the
+/// IOKit functions are looked up at runtime. If a future macOS removes them, the
+/// readings are simply missing ("Unavailable"); nothing crashes.
+private final class HIDSensors {
     private typealias CreateClient  = @convention(c) (CFAllocator?) -> Unmanaged<AnyObject>?
     private typealias SetMatching   = @convention(c) (AnyObject, CFDictionary) -> Int32
     private typealias CopyServices  = @convention(c) (AnyObject) -> Unmanaged<CFArray>?
+    private typealias CopyProperty  = @convention(c) (AnyObject, CFString) -> Unmanaged<AnyObject>?
     private typealias CopyEvent     = @convention(c) (AnyObject, Int64, Int32, Int64) -> Unmanaged<AnyObject>?
     private typealias GetFloatValue = @convention(c) (AnyObject, Int32) -> Double
 
-    private static let lightEventType: Int64 = 12        // kIOHIDEventTypeAmbientLightSensor
-    private static let luxField: Int32 = 12 << 16        // kIOHIDEventFieldAmbientLightSensorLevel
+    private static let lightEvent: Int64 = 12         // kIOHIDEventTypeAmbientLightSensor
+    private static let temperatureEvent: Int64 = 15   // kIOHIDEventTypeTemperature
 
     private var client: AnyObject?
-    private var service: AnyObject?
+    private var lightService: AnyObject?
+    private var ssdServices: [AnyObject] = []
+    private var powerChipServices: [AnyObject] = []
     private var copyEvent: CopyEvent?
     private var getFloatValue: GetFloatValue?
 
@@ -451,26 +499,197 @@ private final class AmbientLightSensor {
               let createPtr   = dlsym(iokit, "IOHIDEventSystemClientCreate"),
               let matchPtr    = dlsym(iokit, "IOHIDEventSystemClientSetMatching"),
               let servicesPtr = dlsym(iokit, "IOHIDEventSystemClientCopyServices"),
+              let propertyPtr = dlsym(iokit, "IOHIDServiceClientCopyProperty"),
               let eventPtr    = dlsym(iokit, "IOHIDServiceClientCopyEvent"),
               let floatPtr    = dlsym(iokit, "IOHIDEventGetFloatValue"),
               let client = unsafeBitCast(createPtr, to: CreateClient.self)(kCFAllocatorDefault)?.takeRetainedValue()
         else { return }
 
-        // Apple vendor page (0xFF00), usage 4 = ambient light sensor.
-        let match = ["PrimaryUsagePage": 0xFF00, "PrimaryUsage": 4] as CFDictionary
-        _ = unsafeBitCast(matchPtr, to: SetMatching.self)(client, match)
-        let services = unsafeBitCast(servicesPtr, to: CopyServices.self)(client)?.takeRetainedValue() as? [AnyObject]
+        let setMatching  = unsafeBitCast(matchPtr, to: SetMatching.self)
+        let copyServices = unsafeBitCast(servicesPtr, to: CopyServices.self)
+        let copyProperty = unsafeBitCast(propertyPtr, to: CopyProperty.self)
+
+        // Apple vendor page 0xFF00: usage 4 = light sensor, usage 5 = heat sensors.
+        func services(usage: Int) -> [AnyObject] {
+            _ = setMatching(client, ["PrimaryUsagePage": 0xFF00, "PrimaryUsage": usage] as CFDictionary)
+            return (copyServices(client)?.takeRetainedValue() as? [AnyObject]) ?? []
+        }
+
+        lightService = services(usage: 4).first
+
+        // Most heat sensors are listed several times; one per name is enough.
+        var seen = Set<String>()
+        for service in services(usage: 5) {
+            guard let name = copyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String,
+                  seen.insert(name).inserted else { continue }
+            if name.hasPrefix("NAND") { ssdServices.append(service) }                // SSD flash memory
+            else if name.hasPrefix("PMU tdie") { powerChipServices.append(service) } // power-management chips
+        }
+        // The power chips have 14 sensors within ~2 °C of each other; 4 give the same picture.
+        powerChipServices = Array(powerChipServices.prefix(4))
 
         self.client = client
-        self.service = services?.first
         self.copyEvent = unsafeBitCast(eventPtr, to: CopyEvent.self)
         self.getFloatValue = unsafeBitCast(floatPtr, to: GetFloatValue.self)
     }
 
-    func lux() -> Double? {
-        guard let service, let copyEvent, let getFloatValue,
-              let event = copyEvent(service, Self.lightEventType, 0, 0)?.takeRetainedValue() else { return nil }
-        let lux = getFloatValue(event, Self.luxField)
-        return lux.isFinite && lux >= 0 ? lux : nil
+    /// Room brightness (lux) and light colour (Kelvin, the value True Tone uses).
+    func light() -> (lux: Double, kelvin: Double?)? {
+        guard let lightService, let getFloatValue,
+              let event = copyEvent?(lightService, Self.lightEvent, 0, 0)?.takeRetainedValue() else { return nil }
+        let lux = getFloatValue(event, Self.field(Self.lightEvent, 0))      // brightness
+        let kelvin = getFloatValue(event, Self.field(Self.lightEvent, 10))  // colour temperature
+        guard lux.isFinite, lux >= 0 else { return nil }
+        return (lux, (1_000...20_000).contains(kelvin) ? kelvin : nil)
+    }
+
+    func ssdTemperature() -> Double? { hottest(ssdServices) }
+    func powerChipTemperature() -> Double? { hottest(powerChipServices) }
+
+    private func hottest(_ services: [AnyObject]) -> Double? {
+        guard let copyEvent, let getFloatValue else { return nil }
+        return services.compactMap { service -> Double? in
+            guard let event = copyEvent(service, Self.temperatureEvent, 0, 0)?.takeRetainedValue() else { return nil }
+            let celsius = getFloatValue(event, Self.field(Self.temperatureEvent, 0))
+            return (-40...150).contains(celsius) ? celsius : nil   // skips unused/invalid sensors
+        }.max()
+    }
+
+    private static func field(_ eventType: Int64, _ index: Int32) -> Int32 { Int32(eventType << 16) | index }
+}
+
+// MARK: - Sensor chip (accelerometer, gyroscope and friends)
+
+/// The Mac's always-on sensor chip hosts the accelerometer, gyroscope and a few
+/// helper sensors. macOS keeps the motion ones switched off and away from normal
+/// apps, but each sensor's driver publishes whether it's on, its own activity
+/// counter, and which programs have it open. That's all we read: Vitals never
+/// switches any of them on.
+private final class SensorChip {
+    private struct Sensor {
+        let driver: io_service_t     // publishes on/off + activity
+        let device: io_service_t?    // where apps' connections show up
+    }
+
+    /// The sensors we show, by the chip's own names.
+    private static let tracked: Set<String> = ["accel", "gyro", "devmotion6", "cma"]
+    private static let friendlyNames = ["locationd": "Location Services", "cameracaptured": "Camera service",
+                                        "audioanalyticsd": "Audio service"]
+
+    private var sensors: [String: Sensor] = [:]
+    private var lastCount: [String: (events: Int, time: UInt64)] = [:]   // for readings a second
+    private let timebase: mach_timebase_info_data_t
+    private let ownPID = getpid()
+
+    init() {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        timebase = info
+
+        var devices: [String: io_service_t] = [:]
+        for (name, device) in Self.services("AppleSPUHIDDevice") {
+            if Self.tracked.contains(name), devices[name] == nil { devices[name] = device } else { IOObjectRelease(device) }
+        }
+        for (name, driver) in Self.services("AppleSPUHIDDriver") {
+            guard Self.tracked.contains(name), sensors[name] == nil else { IOObjectRelease(driver); continue }
+            sensors[name] = Sensor(driver: driver, device: devices.removeValue(forKey: name))
+        }
+        devices.values.forEach { IOObjectRelease($0) }   // devices without a driver we track
+    }
+
+    deinit {
+        for sensor in sensors.values {
+            IOObjectRelease(sensor.driver)
+            if let device = sensor.device { IOObjectRelease(device) }
+        }
+    }
+
+    func statuses() -> [ChipSensorStatus] {
+        sensors.keys.sorted().compactMap { name in sensors[name].map { status(name, $0) } }   // fixed order
+    }
+
+    private func status(_ name: String, _ sensor: Sensor) -> ChipSensorStatus {
+        let interval = (Self.property(sensor.driver, "ReportInterval") as? NSNumber)?.intValue ?? 0   // µs; 0 = not streaming
+        let debug = Self.property(sensor.driver, "DebugState") as? [String: Any]
+        let sinceWake = (debug?["_num_events_after_wake"] as? NSNumber)?.intValue
+        let now = mach_absolute_time()
+
+        var lastActive: Double? = nil
+        if (sinceWake ?? 0) > 0, let stamp = (debug?["_last_event_timestamp"] as? NSNumber)?.uint64Value, now >= stamp {
+            lastActive = seconds(now - stamp)
+        }
+
+        // Readings a second, counted from the sensor's own counter since the last refresh:
+        // some sensors stream while their ReportInterval still says 0. Under 5 a second counts
+        // as not streaming, so slow sensors show their total instead and the text doesn't flicker.
+        var perSecond = interval > 0 ? 1_000_000 / interval : 0
+        if let events = sinceWake {
+            if let before = lastCount[name], events >= before.events, now > before.time {
+                let gap = seconds(now - before.time)
+                if gap >= 0.5 && gap <= 5 {
+                    let measured = Int((Double(events - before.events) / gap).rounded())
+                    perSecond = measured >= 5 ? measured : 0
+                }
+            }
+            lastCount[name] = (events, now)
+        }
+
+        let isOn = interval > 0 || (lastActive ?? .infinity) < 10
+        return ChipSensorStatus(id: name, isOn: isOn,
+                                readingsPerSecond: perSecond,
+                                readingsSinceWake: sinceWake,
+                                lastActiveSecondsAgo: lastActive,
+                                usedBy: isOn ? appsUsing(sensor.device ?? sensor.driver) : [])
+    }
+
+    private func seconds(_ ticks: UInt64) -> Double {
+        Double(ticks) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
+    }
+
+    /// macOS gives every program that opens a device a "user client" object under it,
+    /// stamped "pid 123, Name". WindowServer (macOS's own link to every sensor) and
+    /// Vitals itself are left out.
+    private func appsUsing(_ entry: io_registry_entry_t) -> [String] {
+        var iterator: io_iterator_t = 0
+        guard IORegistryEntryCreateIterator(entry, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively),
+                                            &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var names: [String] = []
+        var object = IOIteratorNext(iterator)
+        while object != IO_OBJECT_NULL {
+            if IOObjectConformsTo(object, "IOUserClient") != 0,
+               let creator = Self.property(object, "IOUserClientCreator") as? String {
+                let parts = creator.split(separator: ",", maxSplits: 1)            // ["pid 123", " Name"]
+                let pid = parts.first.flatMap { Int32($0.dropFirst(4)) }
+                let program = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+                let name = Self.friendlyNames[program] ?? program
+                if !program.isEmpty, program != "WindowServer", pid != ownPID, !names.contains(name) {
+                    names.append(name)
+                }
+            }
+            IOObjectRelease(object)
+            object = IOIteratorNext(iterator)
+        }
+        return names
+    }
+
+    /// (Product name, retained service) for every instance of an IOKit class.
+    private static func services(_ className: String) -> [(String, io_service_t)] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className),
+                                           &iterator) == kIOReturnSuccess else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var found: [(String, io_service_t)] = []
+        var service = IOIteratorNext(iterator)
+        while service != IO_OBJECT_NULL {
+            if let name = property(service, "Product") as? String { found.append((name, service)) }
+            else { IOObjectRelease(service) }
+            service = IOIteratorNext(iterator)
+        }
+        return found
+    }
+
+    private static func property(_ entry: io_registry_entry_t, _ key: String) -> Any? {
+        IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
     }
 }

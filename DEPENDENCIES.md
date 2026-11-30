@@ -30,8 +30,8 @@ Update this file whenever a new `import` is added to the code or a new system to
 | `Combine` | `@Published` / `ObservableObject` reactivity |
 | `CoreGraphics` | Display refresh rate (`CGDisplayCopyDisplayMode`) |
 | `Darwin` | Low-level POSIX calls: `statfs`, `sysctl`, `host_statistics`, `host_processor_info` (CPU/RAM stats) |
-| `IOKit` | Hardware access: SMC (fan + temperature), disk I/O, GPU info, lid open/closed |
-| `IOKit.ps` | Power source / battery info |
+| `IOKit` | Hardware access: SMC (fan, temperature, whole-Mac power `PSTR`), disk I/O, GPU info, lid open/closed, motion-sensor status (from the IORegistry) |
+| `IOKit.ps` | Power source / battery info; charger wattage (`IOPSCopyExternalPowerAdapterDetails`) |
 | `IOKit.hid` | Lid angle (hinge sensor), read as a HID feature report |
 | `AppKit` | Knowing when the panel is shown/hidden, so all updates pause while it's closed; app names (`NSRunningApplication`) |
 | `CoreMediaIO` | Camera on/off (`kCMIODevicePropertyDeviceIsRunningSomewhere`) |
@@ -48,11 +48,14 @@ All of these ship with macOS — nothing to install.
 
 | What | Functions | Notes |
 |------|-----------|-------|
-| Ambient light sensor | `IOHIDEventSystemClientCreate`, `IOHIDEventSystemClientSetMatching`, `IOHIDEventSystemClientCopyServices`, `IOHIDServiceClientCopyEvent`, `IOHIDEventGetFloatValue` (IOKit) | Looked up at runtime with `dlsym`. If a future macOS removes them, the Light sensor row shows "Unavailable"; the app does not crash. |
+| Light sensor (brightness + colour) and named heat sensors (SSD, power chips) | `IOHIDEventSystemClientCreate`, `IOHIDEventSystemClientSetMatching`, `IOHIDEventSystemClientCopyServices`, `IOHIDServiceClientCopyProperty`, `IOHIDServiceClientCopyEvent`, `IOHIDEventGetFloatValue` (IOKit) | Looked up at runtime with `dlsym`. If a future macOS removes them, those readings show as unavailable; the app does not crash. |
+| Whole-Mac power | SMC key `PSTR` (read through the existing SMC access) | Undocumented key; if it's missing, the Power use row shows "--". |
 
 ## Privacy permissions
 
 **None needed.** The Sensors page only reads on/off status. It never turns on the camera or mic, never reads your location, and skips the Wi-Fi network name (that would need Location permission). Bluetooth is read without `IOBluetooth`/`CoreBluetooth`, which would need a Bluetooth permission.
+
+Sensor-chip sensors (accelerometer + gyroscope in one Bosch BMI286, combined motion, motion activity): macOS keeps the motion ones switched off and hidden from normal apps (`motionRestrictedService`). An app can still read the accelerometer by switching it on at the driver level; Vitals deliberately never does. Vitals only reads each sensor's on/off state, its activity counters, and which apps have it open (each app's `IOUserClientCreator` entry), all from the IORegistry.
 
 ---
 

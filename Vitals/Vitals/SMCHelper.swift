@@ -20,6 +20,14 @@ final class SMCHelper {
     func fanMinRPM(index: Int) -> Int? { readFanValue("F\(index)Mn") }
     func fanMaxRPM(index: Int) -> Int? { readFanValue("F\(index)Mx") }
 
+    /// Reads a 4-byte float key, e.g. "PSTR" (whole-Mac power in watts on Apple Silicon).
+    func floatValue(_ key: String) -> Double? {
+        guard let data = readKey(key), data.count == 4 else { return nil }
+        let bits = UInt32(data[0]) | UInt32(data[1]) << 8 | UInt32(data[2]) << 16 | UInt32(data[3]) << 24
+        let value = Double(Float(bitPattern: bits))
+        return value.isFinite ? value : nil
+    }
+
     // Apple Silicon exposes hundreds of raw T* sensors. Rather than dump them all,
     // average each meaningful group into one figure a person actually understands.
     // Tp* = CPU cores, Tg* = GPU, TB* = battery.
