@@ -17,6 +17,7 @@ Update this file whenever a new `import` is added to the code or a new system to
 
 ## Project build settings worth remembering
 
+- **`INFOPLIST_KEY_LSUIElement = YES`** — keeps Vitals out of the Dock; it lives only in the menu bar (quit it from the panel's "Quit Vitals" row).
 - **`ENABLE_APP_SANDBOX = NO`** — required. The app reads the SMC via IOKit, and the sandbox blocks that access. Do **not** turn the sandbox back on or fan/temperature will stop working.
 
 ---
